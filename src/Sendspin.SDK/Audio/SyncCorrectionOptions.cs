@@ -186,7 +186,9 @@ public sealed class SyncCorrectionOptions
     /// <c>N ≤ floor(0.005 × samples_in_chunk)</c> from roles/player/v1.md:174 expressed as a rate.
     /// With the default 5 ms <see cref="HardSyncThresholdMicroseconds"/> below this boundary, the
     /// drop/insert band is reached only when the snap tier is disabled, has stood down, or the
-    /// error is past the re-anchor ceiling.
+    /// error is past the re-anchor ceiling. The boundary changes the mechanism only for a
+    /// corrector that steps frames: <see cref="SyncCorrectedSampleSource"/> with a resampler
+    /// spends the same capped rate through it on both sides.
     /// </remarks>
     public long ResamplingThresholdMicroseconds =>
         (long)Math.Round(EffectiveMaxSpeedCorrection * CorrectionTargetSeconds * 1_000_000.0);
