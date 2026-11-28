@@ -613,6 +613,94 @@ public class SyncCorrectedSampleSourceTests
     }
 
     /// <summary>
+    /// A source that has a resampler spends every continuous correction through it, including the
+    /// band the policy tags <see cref="SyncCorrectionMode.Dropping"/> or
+    /// <see cref="SyncCorrectionMode.Inserting"/>.
+    /// </summary>
+    /// <remarks>
+    /// The rate asked for in that band is the same capped ±0.5% as just below it, so stepping
+    /// frames closes the error no faster — one frame in 200 is exactly 0.5% — and costs a splice
+    /// 240 times a second.
+    /// </remarks>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DropInsertBand_WithAResampler_IsSpentAsRate_NotFrameSteps(bool dropping)
+    {
+        var buffer = SignalBuffer.Sine(1000.0, 0.5);
+        var provider = new ScriptedCorrectionProvider();
+        using var source = new SyncCorrectedSampleSource(buffer, () => 0, provider);
+
+        if (dropping)
+        {
+            provider.SetDropping(200);
+        }
+        else
+        {
+            provider.SetInserting(200);
+        }
+
+        var output = new float[CallbackSamples];
+        const int callbacks = 100;
+        for (var cb = 0; cb < callbacks; cb++)
+        {
+            source.Read(output, 0, CallbackSamples);
+        }
+
+        var expectedRate = dropping ? 1.005 : 0.995;
+        Assert.Equal(expectedRate, source.PlaybackRate, 9);
+        Assert.Equal(0, buffer.SamplesDroppedReported);
+        Assert.Equal(0, buffer.SamplesInsertedReported);
+
+        // The correction still lands: input is consumed at the rate, to within what the
+        // resampler is holding.
+        var outputFrames = (long)callbacks * (CallbackSamples / Channels);
+        Assert.InRange(buffer.FramesDelivered - (outputFrames * expectedRate), -8, 8);
+    }
+
+    /// <summary>
+    /// The audible difference between the two mechanisms, on the same correction.
+    /// </summary>
+    /// <remarks>
+    /// A 1 kHz tone corrected at the cap comes out at 1005 Hz either way. Frame-stepped, its phase
+    /// also jumps by a sample's worth 240 times a second: sidebands some 30 dB down, a buzz under
+    /// any sustained note. What is left after the best-fit 1005 Hz sinusoid is that buzz.
+    /// </remarks>
+    [Fact]
+    public void DropInsertBand_WithAResampler_KeepsATonePure()
+    {
+        const double frequency = 1000.0;
+
+        var buffer = SignalBuffer.Sine(frequency, 0.5);
+        var provider = new ScriptedCorrectionProvider();
+        using var source = new SyncCorrectedSampleSource(buffer, () => 0, provider);
+
+        provider.SetDropping(200);
+
+        var output = new float[CallbackSamples];
+        var played = new List<float>();
+        for (var cb = 0; cb < 60; cb++)
+        {
+            source.Read(output, 0, CallbackSamples);
+
+            // Past the first callbacks, which are the resampler priming.
+            if (cb >= 10)
+            {
+                for (var i = 0; i < CallbackSamples; i += Channels)
+                {
+                    played.Add(output[i]);
+                }
+            }
+        }
+
+        var residualDb = ResidualAfterSineFitDb(played, frequency * 1.005);
+
+        Assert.True(
+            residualDb < -50,
+            $"correcting at the cap left {residualDb:F1} dB of everything-but-the-tone under a 1 kHz sine");
+    }
+
+    /// <summary>
     /// The provider emits a rate whatever mechanism the host runs, because it cannot see which
     /// one the host has: the options it was built from are its own copy, not the buffer's. It
     /// used to decide from that copy, so a mismatched pair produced a rate nothing applied.
@@ -922,6 +1010,38 @@ public class SyncCorrectedSampleSourceTests
         }
 
         return maxDelta;
+    }
+
+    /// <summary>
+    /// Fits the sinusoid of <paramref name="frequencyHz"/> that best matches
+    /// <paramref name="samples"/> and returns what is left over, in dB relative to the signal —
+    /// distortion and noise against the tone, by least squares rather than by FFT bin.
+    /// </summary>
+    private static double ResidualAfterSineFitDb(List<float> samples, double frequencyHz)
+    {
+        var omega = 2 * Math.PI * frequencyHz / SampleRate;
+        double ss = 0, cc = 0, sc = 0, xs = 0, xc = 0, xx = 0;
+
+        for (var n = 0; n < samples.Count; n++)
+        {
+            var s = Math.Sin(omega * n);
+            var c = Math.Cos(omega * n);
+            double x = samples[n];
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+            xs += x * s;
+            xc += x * c;
+            xx += x * x;
+        }
+
+        // Normal equations for x ≈ a·sin + b·cos.
+        var det = (ss * cc) - (sc * sc);
+        var a = ((xs * cc) - (xc * sc)) / det;
+        var b = ((xc * ss) - (xs * sc)) / det;
+
+        var residual = xx - (a * xs) - (b * xc);
+        return 10 * Math.Log10(Math.Max(residual, double.Epsilon) / xx);
     }
 
     /// <summary>

@@ -139,7 +139,8 @@ public interface ITimedAudioBuffer : IDisposable
 
     /// <summary>
     /// Gets whether a one-shot hard sync is in flight right now — the buffer is skipping
-    /// buffered content, or emitting silence, to close the error in a single discontinuity.
+    /// buffered content, or holding the read cursor back, to close the error in a single
+    /// discontinuity.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -250,9 +251,10 @@ public interface ITimedAudioBuffer : IDisposable
     /// <para>
     /// <b>It does apply the one-shot hard sync</b>
     /// (<see cref="SyncCorrectionOptions.HardSyncThresholdMicroseconds"/>). Skipping buffered
-    /// content, or emitting silence the buffer never held, is a timeline operation no external
-    /// corrector can perform on the samples it has already been handed — so the snap belongs to
-    /// the buffer on both paths. While one is in flight, a
+    /// content, or emitting output without advancing the cursor, is a timeline operation no
+    /// external corrector can perform on the samples it has already been handed — so the snap
+    /// belongs to the buffer on both paths, and what it returns around one is blended rather
+    /// than bit-exact buffer content. While one is in flight, a
     /// <see cref="SyncCorrectionCalculator"/> reports
     /// <see cref="SyncCorrectionMode.HardSync"/> with a neutral rate; a custom
     /// <see cref="ISyncCorrectionProvider"/> should treat that mode the same way rather than

@@ -414,7 +414,8 @@ derived, not set — `EffectiveMaxSpeedCorrection × CorrectionTargetSeconds` (1
 defaults), the largest error the continuous tier can actually close at the cap — so it can never
 describe a band wider than that tier can reach (issue #267). With the default 5 ms hard-sync
 threshold below it, the drop/insert band above it is reached only when the snap tier is disabled or
-has stood down.
+has stood down. `SyncCorrectedSampleSource` with a resampler keeps resampling there too: the rate
+is the same capped one, so stepping frames would close the error no faster, only audibly.
 
 A correction is always expressed as a **playback rate**, in every tier. That is the single
 currency between a provider and whoever applies it: a provider cannot see whether its caller has

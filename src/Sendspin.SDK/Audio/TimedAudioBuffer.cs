@@ -80,6 +80,17 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
     private long _hardSyncCount;
     private long? _hardSyncStallWarnedAtMicroseconds;
 
+    // Splice blending for a snap that interrupts playing audio: a bare jump in the content is a
+    // step in the waveform, i.e. a click. _spliceTail holds what would have played next had
+    // there been no jump, and fades out under whatever is emitted instead.
+    private const double SpliceCrossfadeMilliseconds = 10;
+    private readonly float[] _spliceTail;
+    private int _spliceTailSamples;       // Valid samples in _spliceTail; 0 = no crossfade armed
+    private int _spliceTailPosition;      // Samples of the crossfade already applied
+    private bool _hardSyncBlendPending;   // Snap in flight interrupts playing audio, not yet applied
+    private bool _hardSyncHoldBlended;    // Early snap in flight is being blended at both ends
+    private int _hardSyncReplaySamples = -1; // Offset of the audio an early snap plays ahead; -1 = none
+
     // Configuration
     private readonly int _sampleRate;
     private readonly int _channels;
@@ -345,6 +356,9 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
         _segments = new Queue<TimestampedSegment>();
         _microsecondsPerSample = 1_000_000.0 / (_sampleRate * _channels);
         _hardSyncStall = new HardSyncStallDetector(_syncOptions);
+
+        // Allocated here so the audio thread never has to.
+        _spliceTail = new float[(int)(_sampleRate * SpliceCrossfadeMilliseconds / 1000) * _channels];
     }
 
     /// <summary>
@@ -549,7 +563,7 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
             "(error {ErrorMs:+0.00;-0.00}ms, timing={TimingSource})",
             _hardSyncCount,
             reason,
-            samples > 0 ? "skipping" : "inserting silence for",
+            samples > 0 ? "skipping" : "holding back",
             Math.Abs(samples) * _microsecondsPerSample / 1000.0,
             errorMicroseconds / 1000.0,
             TimingSourceName ?? "unknown");
@@ -688,6 +702,7 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
                     LogUnderrunIfNeeded(currentLocalTime);
                 }
 
+                FadeInAfterInterruptedSplice();
                 buffer.Fill(0f);
                 return 0;
             }
@@ -706,6 +721,7 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
 
             // Apply sync correction: drop or insert frames
             var (actualRead, outputCount) = ReadWithSyncCorrection(buffer.Slice(hardSyncSilence), toRead);
+            ApplySpliceCrossfade(buffer.Slice(hardSyncSilence, outputCount));
             outputCount += hardSyncSilence;
 
             _count -= actualRead;
@@ -774,6 +790,7 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
                     LogUnderrunIfNeeded(currentLocalTime);
                 }
 
+                FadeInAfterInterruptedSplice();
                 buffer.Fill(0f);
                 return 0;
             }
@@ -794,6 +811,7 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
             // Read samples directly WITHOUT continuous sync correction
             var toRead = Math.Min(buffer.Length - hardSyncSilence, _count);
             ReadSamplesFromBuffer(buffer.Slice(hardSyncSilence, toRead));
+            ApplySpliceCrossfade(buffer.Slice(hardSyncSilence, toRead));
 
             _count -= toRead;
             _totalRead += toRead;
@@ -957,6 +975,8 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
             // whatever it had already applied is absorbed by the end-of-window baseline.
             _pendingHardSyncSamples = 0;
             _hardSyncCompleted = false;
+            _hardSyncBlendPending = false;
+            EndHardSyncHold();
             ResetHardSyncStall();
 
             // The new connection may be to a server whose clock restarted; see Write.
@@ -1042,6 +1062,8 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
             // anchor.
             var inFlight = SamplesToMicroseconds(_pendingHardSyncSamples);
             _pendingHardSyncSamples = 0;
+            _hardSyncBlendPending = false;
+            EndHardSyncHold();
             if (!ScheduleSnap(shift + inFlight, "output delay") && inFlight != 0)
             {
                 // The two cancelled out, so the snap that was in flight has ended here: re-seed
@@ -1097,6 +1119,10 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
         _segmentGapMicroseconds = 0;
         _pendingHardSyncSamples = 0;
         _hardSyncCompleted = false;
+        _hardSyncBlendPending = false;
+        _hardSyncHoldBlended = false;
+        _hardSyncReplaySamples = -1;
+        _spliceTailSamples = 0;
         ResetHardSyncStall();
 
         // Sync error tracking, reset in full — as the Python CLI's clear() does for a track
@@ -1975,6 +2001,9 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
         if (ScheduleSnap(_currentSyncErrorMicroseconds, "threshold"))
         {
             _hardSyncStall.RecordSnap(_currentSyncErrorMicroseconds, PlaybackTimeMicroseconds);
+
+            // Unlike the startup alignment, this lands in playing audio and needs blending.
+            _hardSyncBlendPending = true;
         }
     }
 
@@ -1982,14 +2011,24 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
     /// Applies as much of a scheduled one-shot snap as this callback allows.
     /// Must be called under lock.
     /// </summary>
-    /// <param name="buffer">Output buffer; silence is written at its head when inserting.</param>
-    /// <returns>Samples of silence written at the head of <paramref name="buffer"/>.</returns>
+    /// <param name="buffer">Output buffer; the hold is written at its head when early.</param>
+    /// <returns>
+    /// Samples written at the head of <paramref name="buffer"/> without consuming any.
+    /// </returns>
     /// <remarks>
+    /// <para>
     /// Late (positive pending) skips buffered content, which advances the read cursor without
-    /// producing output and closes the error immediately. Early (negative pending) emits
-    /// silence, which produces output without advancing the cursor and closes the error over
-    /// the duration of the silence. Either way the excess routinely exceeds one callback, so
-    /// the remainder carries to the next one.
+    /// producing output and closes the error immediately. Early (negative pending) produces
+    /// output without advancing the cursor and closes the error over its duration. Either way
+    /// the excess routinely exceeds one callback, so the remainder carries to the next one.
+    /// </para>
+    /// <para>
+    /// A snap that interrupts playing audio is blended rather than cut. A skip crossfades from
+    /// the content it leaves into the content it lands on. An early snap fills its hold with the
+    /// buffered audio ahead of the cursor, played without being consumed, and crossfades back;
+    /// with too little buffered for that it fades to silence and back in. An early start is
+    /// still primed with plain silence: nothing has played yet.
+    /// </para>
     /// </remarks>
     private int ApplyPendingHardSync(Span<float> buffer)
     {
@@ -2000,8 +2039,18 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
 
         var frameSamples = _channels;
 
+        // Only the first application of a snap follows audio that was playing.
+        var blend = _hardSyncBlendPending;
+        _hardSyncBlendPending = false;
+
         if (_pendingHardSyncSamples > 0)
         {
+            if (blend)
+            {
+                // What would have played next, before the cursor moves past it.
+                CaptureSpliceTail(offsetSamples: 0);
+            }
+
             // One segment at a time, so a forward step in the content is seen at the boundary
             // it sits on and not skipped across.
             while (_pendingHardSyncSamples >= frameSamples && _count > 0 && _segments.Count > 0)
@@ -2035,8 +2084,29 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
             {
                 CompleteHardSync();
             }
+            else
+            {
+                // The skip outran the buffered audio: an underrun follows, so there is nothing to
+                // crossfade into. Fade in when audio returns.
+                FadeInAfterInterruptedSplice();
+            }
 
             return 0;
+        }
+
+        if (blend)
+        {
+            _hardSyncHoldBlended = true;
+
+            // Playing ahead needs the whole hold buffered, plus the tail the return fades from.
+            if (_count >= -_pendingHardSyncSamples + _spliceTail.Length)
+            {
+                _hardSyncReplaySamples = 0;
+            }
+            else
+            {
+                CaptureSpliceTail(offsetSamples: 0);
+            }
         }
 
         var toInsert = (int)Math.Min(-_pendingHardSyncSamples, buffer.Length);
@@ -2044,17 +2114,124 @@ public sealed class TimedAudioBuffer : ITimedAudioBuffer
 
         if (toInsert > 0)
         {
-            buffer.Slice(0, toInsert).Fill(0f);
+            var inserted = buffer.Slice(0, toInsert);
+            if (_hardSyncReplaySamples >= 0)
+            {
+                var played = PeekSamplesFromBufferAtOffset(inserted, toInsert, _hardSyncReplaySamples);
+                inserted.Slice(played).Fill(0f);
+                _hardSyncReplaySamples += toInsert;
+            }
+            else
+            {
+                inserted.Fill(0f);
+                ApplySpliceCrossfade(inserted);
+            }
+
             _samplesInsertedForSync += toInsert;
             _pendingHardSyncSamples += toInsert;
         }
 
         if (-_pendingHardSyncSamples < frameSamples)
         {
+            EndHardSyncHold();
             CompleteHardSync();
         }
 
         return toInsert;
+    }
+
+    /// <summary>
+    /// Ends an early snap's blended hold, arming the blend back into the audio at the cursor:
+    /// a crossfade out of what was played ahead, or a fade in from silence. Must be called under
+    /// lock; does nothing when no blended hold is in flight.
+    /// </summary>
+    private void EndHardSyncHold()
+    {
+        if (_hardSyncReplaySamples >= 0)
+        {
+            CaptureSpliceTail(_hardSyncReplaySamples);
+        }
+        else if (_hardSyncHoldBlended && _spliceTailSamples == 0)
+        {
+            // A fade-out still in progress is left to finish under the returning audio instead.
+            ArmFadeIn();
+        }
+
+        _hardSyncReplaySamples = -1;
+        _hardSyncHoldBlended = false;
+    }
+
+    /// <summary>
+    /// Arms a crossfade out of the buffered audio at <paramref name="offsetSamples"/> past the
+    /// read cursor. Must be called under lock.
+    /// </summary>
+    private void CaptureSpliceTail(int offsetSamples)
+    {
+        var peeked = PeekSamplesFromBufferAtOffset(_spliceTail, _spliceTail.Length, offsetSamples);
+        _spliceTailSamples = peeked - (peeked % _channels);
+        _spliceTailPosition = 0;
+    }
+
+    /// <summary>
+    /// Arms a fade in from silence for the next audio read. Must be called under lock.
+    /// </summary>
+    private void ArmFadeIn()
+    {
+        Array.Clear(_spliceTail);
+        _spliceTailSamples = _spliceTail.Length;
+        _spliceTailPosition = 0;
+    }
+
+    /// <summary>
+    /// The buffer ran dry part way through a splice blend. What is left of the tail belongs to
+    /// audio that has now been cut off, so the audio that eventually returns fades in from
+    /// silence rather than out of it. Must be called under lock.
+    /// </summary>
+    private void FadeInAfterInterruptedSplice()
+    {
+        if (_spliceTailSamples != 0)
+        {
+            ArmFadeIn();
+        }
+    }
+
+    /// <summary>
+    /// Fades the armed splice tail out under <paramref name="fresh"/>, the samples about to be
+    /// emitted in its place. Must be called under lock; does nothing when no crossfade is armed.
+    /// </summary>
+    /// <remarks>
+    /// A raised cosine, equal-gain, so the result never exceeds the larger of the two inputs. It
+    /// carries across callbacks: a host may read in blocks shorter than the fade.
+    /// </remarks>
+    private void ApplySpliceCrossfade(Span<float> fresh)
+    {
+        if (_spliceTailSamples == 0)
+        {
+            return;
+        }
+
+        var fadeFrames = _spliceTailSamples / _channels;
+        var samples = Math.Min(fresh.Length, _spliceTailSamples - _spliceTailPosition);
+        samples -= samples % _channels;
+
+        for (var i = 0; i < samples; i += _channels)
+        {
+            // Sampled at frame centres, so neither end of the fade sits exactly on 0 or 1.
+            var frame = (_spliceTailPosition + i) / _channels;
+            var fadeIn = (float)(0.5 - (0.5 * Math.Cos(Math.PI * (frame + 0.5) / fadeFrames)));
+
+            for (var c = 0; c < _channels; c++)
+            {
+                var tail = _spliceTail[_spliceTailPosition + i + c];
+                fresh[i + c] = tail + ((fresh[i + c] - tail) * fadeIn);
+            }
+        }
+
+        _spliceTailPosition += samples;
+        if (_spliceTailPosition >= _spliceTailSamples)
+        {
+            _spliceTailSamples = 0;
+        }
     }
 
     /// <summary>

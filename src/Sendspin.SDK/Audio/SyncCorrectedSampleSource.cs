@@ -364,14 +364,10 @@ public sealed class SyncCorrectedSampleSource : IAudioSampleSource, IPlaybackLif
             : 1.0;
 
         // The mechanism is this object's to choose: it is the only one that can see whether a
-        // resampler exists. The provider's tier still gets a say in one direction — Dropping and
-        // Inserting mean the error is past what SyncCorrectionOptions.ResamplingThresholdMicroseconds
-        // considers worth trimming smoothly — but a rate is all it ever emits.
-        var mode = _correctionProvider.CurrentMode;
-        var stepping = _resampler is null
-            || mode is SyncCorrectionMode.Dropping or SyncCorrectionMode.Inserting;
-
-        if (!stepping)
+        // resampler exists, and a rate is all the provider ever emits. A resampler takes every
+        // tier: Dropping and Inserting carry the same capped rate as the tier below them, so
+        // stepping frames there would close the error no faster, only audibly.
+        if (_resampler is not null)
         {
             return new CallbackCorrection(rate, 0, 0);
         }
@@ -379,7 +375,6 @@ public sealed class SyncCorrectedSampleSource : IAudioSampleSource, IPlaybackLif
         var (dropEveryN, insertEveryN) =
             SyncCorrectionPolicy.SteppingIntervalFrames(rate, _options, _channels);
 
-        // The resampler, if there is one, stays at unity: the speed is being spent on the splices.
         return new CallbackCorrection(1.0, dropEveryN, insertEveryN);
     }
 
@@ -590,7 +585,7 @@ public sealed class SyncCorrectedSampleSource : IAudioSampleSource, IPlaybackLif
 
     /// <summary>
     /// Fills <paramref name="frames"/> frames from <see cref="ITimedAudioBuffer.ReadRaw"/>,
-    /// applying discrete drop/insert when the provider asks for it, and reports what was applied
+    /// applying discrete drop/insert when this source has no resampler, and reports what was applied
     /// back to the buffer.
     /// </summary>
     /// <returns>Frames actually produced; fewer than requested when the buffer under-delivers.</returns>
@@ -860,8 +855,8 @@ public sealed class SyncCorrectedSampleSource : IAudioSampleSource, IPlaybackLif
     /// whichever currency this source can actually spend.
     /// </summary>
     /// <param name="ResamplerRate">
-    /// Rate for the resampler. Exactly 1.0 when there is no resampler, when the speed is being
-    /// spent on splices instead, and while the buffer's one-shot snap is in flight.
+    /// Rate for the resampler. Exactly 1.0 when there is no resampler, the speed being spent on
+    /// splices instead, and while the buffer's one-shot snap is in flight.
     /// </param>
     /// <param name="DropEveryNFrames">Drop one frame every N; 0 when not dropping.</param>
     /// <param name="InsertEveryNFrames">Insert one frame every N; 0 when not inserting.</param>
