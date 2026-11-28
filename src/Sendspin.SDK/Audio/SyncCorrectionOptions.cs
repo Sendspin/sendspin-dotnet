@@ -122,7 +122,9 @@ public sealed class SyncCorrectionOptions
     /// otherwise exceed the ±1 ms floor, drop a leading prefix if late or insert
     /// silence if early. Grinding a 50 ms error out at 0.5% would take 10 s, during
     /// which this player audibly trails every reference player in the group; the snap
-    /// closes it inside one callback.
+    /// closes it inside one callback. A snap that lands in playing audio is blended at its
+    /// edges, and an early one is filled from the audio buffered ahead when there is enough
+    /// of it rather than with silence.
     /// </para>
     /// <para>
     /// The tier sits between the rate/drop-insert band and
@@ -135,8 +137,8 @@ public sealed class SyncCorrectionOptions
     /// <para>
     /// The snap is applied by <see cref="TimedAudioBuffer"/> itself on both the default
     /// (<c>Read</c>) and the external (<c>ReadRaw</c>) correction paths, because skipping
-    /// buffered content or manufacturing silence is a buffer-timeline operation an
-    /// external corrector cannot perform on the samples it has already been handed.
+    /// buffered content or emitting output without advancing is a buffer-timeline operation
+    /// an external corrector cannot perform on the samples it has already been handed.
     /// </para>
     /// </remarks>
     public long HardSyncThresholdMicroseconds { get; set; } = 5_000;
